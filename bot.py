@@ -117,6 +117,7 @@ REFERRAL_REWARD_AMOUNT = 2.0
 MIN_WALLET_TOPUP = 15.0
 MAX_WALLET_TOPUP = 50000.0
 MAX_UTR_ATTEMPTS = 3
+UTR_RECHECK_COOLDOWN_SECONDS = 10
 PAYMENT_SESSION_TTL_SECONDS = 15 * 60
 
 MAIN_CHANNEL_URL = "https://t.me/+6ByfGDRBKgsxMjZl"
@@ -577,7 +578,7 @@ def generate_upi_qr(
 
 
 # =====================================================================
-# Firebase Bot Promo Coupons & User Refund Helpers
+# Firebase Bot Promo Coupons, User Refund & Revoke Balance Helpers
 # =====================================================================
 
 
@@ -674,6 +675,87 @@ def redeem_bot_promo_coupon(user_id: int, raw_code: str) -> dict[str, Any]:
         "referral_balance": ref_bal,
         "total_balance": round(new_avail + ref_bal, 2),
         "remaining_claims": max(0, max_users - new_claimed_count),
+    }
+
+
+def lookup_user_by_id_or_username(raw_query: str) -> dict[str, Any] | None:
+    s = (raw_query or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        direct = fb_ref(f"users/{int(s)}").get()
+        if isinstance(direct, dict):
+            row = dict(direct)
+            row["user_id"] = int(row.get("user_id") or int(s))
+            return row
+
+    clean_uname = s.lstrip("@").strip().lower()
+    if not clean_uname:
+        return None
+
+    all_users = fb_ref("users").get()
+    if isinstance(all_users, dict):
+        for uid_key, udata in all_users.items():
+            if not isinstance(udata, dict):
+                continue
+            uname = str(udata.get("username") or "").lstrip("@").strip().lower()
+            if uname and uname == clean_uname:
+                row = dict(udata)
+                row["user_id"] = int(row.get("user_id") or uid_key)
+                return row
+    return None
+
+
+def revoke_user_wallet_balance(user_id: int, revoke_amount: float) -> dict[str, Any]:
+    uref = fb_ref(f"users/{user_id}")
+    user_data = uref.get()
+    if not isinstance(user_data, dict):
+        return {"ok": False, "reason": f"User {user_id} record not found in Firebase."}
+
+    amt = round(float(revoke_amount), 2)
+    if not math.isfinite(amt) or amt <= 0:
+        return {"ok": False, "reason": "Revoke amount must be greater than ₹0."}
+
+    prev_avail = round(float(user_data.get("wallet_balance", 0.0)), 2)
+    ref_bal = round(float(user_data.get("referral_earnings", 0.0)), 2)
+    prev_total = round(prev_avail + ref_bal, 2)
+
+    new_avail = round(prev_avail - amt, 2)
+    new_total = round(new_avail + ref_bal, 2)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    revoke_id = f"RVK{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}"
+
+    uref.update({"wallet_balance": new_avail})
+    fb_ref(f"admin_revokes/{revoke_id}").set(
+        {
+            "revoke_id": revoke_id,
+            "user_id": user_id,
+            "username": user_data.get("username", ""),
+            "first_name": user_data.get("first_name", ""),
+            "revoked_amount": amt,
+            "previous_available_balance": prev_avail,
+            "new_available_balance": new_avail,
+            "referral_balance": ref_bal,
+            "previous_total_balance": prev_total,
+            "new_total_balance": new_total,
+            "admin_id": ADMIN_ID,
+            "created_at": now_iso,
+        }
+    )
+
+    return {
+        "ok": True,
+        "revoke_id": revoke_id,
+        "user_id": user_id,
+        "username": user_data.get("username"),
+        "first_name": user_data.get("first_name"),
+        "revoked_amount": amt,
+        "previous_available_balance": prev_avail,
+        "new_available_balance": new_avail,
+        "referral_balance": ref_bal,
+        "previous_total_balance": prev_total,
+        "new_total_balance": new_total,
     }
 
 
@@ -1487,6 +1569,8 @@ def create_payment_session(
         "user_id": user_id,
         "chat_id": chat_id,
         "qr_message_id": None,
+        "admin_approval_message_id": None,
+        "last_recheck_ts": 0,
         "purpose": purpose,
         "slot_id": slot_id,
         "sub_id": sub_id,
@@ -2156,7 +2240,17 @@ async def send_admin_utr_approval_request(
     utr: str,
     quantity: int,
     purpose: str,
+    previous_admin_msg_id: int | None = None,
 ) -> None:
+    if previous_admin_msg_id:
+        try:
+            await context.bot.delete_message(
+                chat_id=ADMIN_ID,
+                message_id=int(previous_admin_msg_id),
+            )
+        except TelegramError:
+            pass
+
     safe_username = format_username(username)
     order_id_display = html.escape(order_id) if purpose == "coupon" and order_id else "N/A (Wallet)"
     qty_display = format_qty_expression(int(quantity)) if purpose == "coupon" else "N/A"
@@ -2172,12 +2266,16 @@ async def send_admin_utr_approval_request(
         f"• <b>Quantity:</b> <b>{qty_display}</b>"
     )
     try:
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             chat_id=ADMIN_ID,
             text=admin_text,
             reply_markup=build_utr_admin_approval_keyboard(txid),
             parse_mode="HTML",
         )
+        if sent and getattr(sent, "message_id", None):
+            fb_ref(f"wallet_deposits/{txid}").update(
+                {"admin_approval_message_id": sent.message_id}
+            )
     except TelegramError as exc:
         logger.error("Failed to send UTR approval request to admin %s: %s", ADMIN_ID, exc)
 
@@ -2323,7 +2421,7 @@ def build_main_menu_keyboard() -> ReplyKeyboardMarkup:
 
 
 def build_admin_inbox_menu_keyboard() -> InlineKeyboardMarkup:
-    """Broadcast, User List, Check Order ID, Maintenance Mode, Create Coupon for Bot, Refund User, Change UPI ID + Cancel."""
+    """Broadcast, User List, Check Order ID, Maintenance Mode, Create Coupon for Bot, Refund User, Revoke Balance, Change UPI ID + Cancel."""
     return InlineKeyboardMarkup(
         [
             [
@@ -2364,15 +2462,48 @@ def build_admin_inbox_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 styled_inline_btn(
+                    text="➖ Revoke Balance",
+                    style="danger",
+                    callback_data="adm_revoke_bal",
+                ),
+                styled_inline_btn(
                     text="💳 Change UPI ID",
                     style="success",
                     callback_data="adm_change_upi",
                 ),
+            ],
+            [
                 styled_inline_btn(
                     text="❌ Cancel",
                     style="danger",
                     callback_data="back_to_home",
+                )
+            ],
+        ]
+    )
+
+
+def build_admin_broadcast_target_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                styled_inline_btn(
+                    text="👥 All Users",
+                    style="success",
+                    callback_data="adm_bcast_all",
                 ),
+                styled_inline_btn(
+                    text="👤 Single User",
+                    style="primary",
+                    callback_data="adm_bcast_single",
+                ),
+            ],
+            [
+                styled_inline_btn(
+                    text="❌ Cancel",
+                    style="danger",
+                    callback_data="adm_menu",
+                )
             ],
         ]
     )
@@ -3927,7 +4058,7 @@ async def start_command(
 async def admin_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Unlocked /admin command with Broadcast, User List, Check Order ID, Maintenance Mode, Create Coupon for Bot, Refund User, Change UPI ID + Cancel."""
+    """Unlocked /admin command with Broadcast, User List, Check Order ID, Maintenance Mode, Create Coupon for Bot, Refund User, Revoke Balance, Change UPI ID + Cancel."""
     user = update.effective_user
     if not user or not update.message:
         return
@@ -4262,6 +4393,7 @@ async def run_utr_verification_flow(
     context: ContextTypes.DEFAULT_TYPE,
     increment_attempt: bool = True,
     status_message_to_edit: Any = None,
+    is_recheck: bool = False,
 ) -> None:
     async with get_user_lock(user_id):
         clean_utr = (raw_input or "").strip()
@@ -4299,6 +4431,31 @@ async def run_utr_verification_flow(
             else:
                 await context.bot.send_message(chat_id=chat_id, text=exp_text, parse_mode="HTML")
             return
+
+        if is_recheck:
+            now_ts = int(time.time())
+            last_recheck_ts = int(deposit.get("last_recheck_ts") or 0)
+            elapsed = now_ts - last_recheck_ts
+            if last_recheck_ts > 0 and elapsed < UTR_RECHECK_COOLDOWN_SECONDS:
+                wait_sec = UTR_RECHECK_COOLDOWN_SECONDS - elapsed
+                cd_text = (
+                    f"⏳ <b>Please Wait {wait_sec}s</b>\n\n"
+                    f"You can send a re-check request once every <b>{UTR_RECHECK_COOLDOWN_SECONDS} seconds</b>."
+                )
+                if status_message_to_edit:
+                    try:
+                        await status_message_to_edit.edit_text(
+                            cd_text,
+                            reply_markup=build_utr_retry_keyboard(
+                                txid, max(0, MAX_UTR_ATTEMPTS - int(deposit.get("attempts", 0)))
+                            ),
+                            parse_mode="HTML",
+                        )
+                    except TelegramError:
+                        pass
+                else:
+                    await context.bot.send_message(chat_id=chat_id, text=cd_text, parse_mode="HTML")
+                return
 
         if contains_url(clean_utr):
             err_text = (
@@ -4349,6 +4506,9 @@ async def run_utr_verification_flow(
                 await context.bot.send_message(chat_id=chat_id, text=fail_text, parse_mode="HTML")
             return
 
+        if is_recheck:
+            fb_ref(f"wallet_deposits/{txid}").update({"last_recheck_ts": int(time.time())})
+
         expected_amount = float(deposit["amount"])
         attempts_left = max(0, MAX_UTR_ATTEMPTS - attempts_used)
 
@@ -4378,6 +4538,7 @@ async def run_utr_verification_flow(
 
         context.user_data.pop("awaiting_utr_txid", None)
         u_row = get_user_row(user_id) or {}
+        prev_admin_msg_id = deposit.get("admin_approval_message_id")
 
         await send_admin_utr_approval_request(
             context=context,
@@ -4389,6 +4550,7 @@ async def run_utr_verification_flow(
             utr=clean_utr,
             quantity=int(deposit.get("quantity") or 1),
             purpose=str(deposit.get("purpose") or "wallet"),
+            previous_admin_msg_id=int(prev_admin_msg_id) if prev_admin_msg_id else None,
         )
 
         retry_kb = build_utr_retry_keyboard(txid, attempts_left)
@@ -4436,8 +4598,6 @@ async def handle_admin_utr_decision_callback(
     target_chat_id = int(deposit.get("chat_id") or target_user_id)
     clean_utr = str(deposit.get("utr") or "").strip()
     expected_amount = float(deposit.get("amount") or 0.0)
-    order_id_val = str(deposit.get("order_id") or "").strip()
-    qty_val = int(deposit.get("quantity") or 1)
     purpose_val = str(deposit.get("purpose") or "wallet")
 
     if action == "utr_rej":
@@ -4445,7 +4605,7 @@ async def handle_admin_utr_decision_callback(
             await query.answer("Already accepted & verified.", show_alert=True)
             return
         cancel_expiry_job(context, txid)
-        fb_ref(f"wallet_deposits/{txid}").update({"status": "rejected"})
+        fb_ref(f"wallet_deposits/{txid}").update({"status": "rejected", "admin_approval_message_id": None})
         await query.answer("Payment rejected.")
         try:
             await query.edit_message_text(
@@ -4492,6 +4652,7 @@ async def handle_admin_utr_decision_callback(
                 return
 
             cancel_expiry_job(context, txid)
+            fb_ref(f"wallet_deposits/{txid}").update({"admin_approval_message_id": None})
 
             if purpose_val == "coupon" and fresh_dep.get("slot_id"):
                 async with _INVENTORY_LOCK:
@@ -4857,6 +5018,54 @@ async def handle_menu_text(
         )
 
 
+async def _execute_broadcast_to_users(
+    context: ContextTypes.DEFAULT_TYPE,
+    status_msg: Any,
+    source_chat_id: int,
+    source_message_id: int,
+    target_users: list[dict[str, Any]],
+) -> None:
+    sent_ok = 0
+    blocked_cnt = 0
+    failed_cnt = 0
+
+    for u in target_users:
+        target_uid = int(u["user_id"])
+        try:
+            await context.bot.copy_message(
+                chat_id=target_uid,
+                from_chat_id=source_chat_id,
+                message_id=source_message_id,
+            )
+            sent_ok += 1
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 0.5)
+            try:
+                await context.bot.copy_message(
+                    chat_id=target_uid,
+                    from_chat_id=source_chat_id,
+                    message_id=source_message_id,
+                )
+                sent_ok += 1
+            except TelegramError:
+                failed_cnt += 1
+        except Forbidden:
+            blocked_cnt += 1
+        except TelegramError:
+            failed_cnt += 1
+        await asyncio.sleep(0.04)
+
+    await status_msg.edit_text(
+        "✅ <b>Broadcast Completed!</b>\n\n"
+        f"• <b>Target Users:</b> <b>{len(target_users)}</b>\n"
+        f"• <b>Delivered:</b> <b>{sent_ok}</b>\n"
+        f"• <b>Blocked / Deactivated:</b> {blocked_cnt}\n"
+        f"• <b>Failed:</b> {failed_cnt}",
+        reply_markup=build_admin_inbox_menu_keyboard(),
+        parse_mode="HTML",
+    )
+
+
 async def handle_inline_callbacks(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -4918,6 +5127,176 @@ async def handle_inline_callbacks(
             )
             return
 
+        if data == "adm_revoke_bal":
+            clear_all_pending_input_states(context)
+            await query.answer()
+            context.user_data["admin_cmd_state"] = {
+                "mode": "revoke_balance",
+                "step": "user",
+            }
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        styled_inline_btn(
+                            text="❌ Cancel", style="danger", callback_data="adm_menu"
+                        )
+                    ]
+                ]
+            )
+            await query.edit_message_text(
+                text=(
+                    "➖ <b>Revoke Balance — Step 1</b>\n\n"
+                    "Please enter the user's <b>Telegram ID</b> or <b>@username</b>:"
+                ),
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            return
+
+        if data == "adm_rvk_yes":
+            cmd_state = context.user_data.get("admin_cmd_state")
+            if (
+                not isinstance(cmd_state, dict)
+                or cmd_state.get("mode") != "revoke_balance"
+                or cmd_state.get("step") != "confirm"
+            ):
+                await query.answer("Revoke session expired. Please start again.", show_alert=True)
+                return
+
+            target_uid = int(cmd_state.get("user_id") or 0)
+            revoke_amt = float(cmd_state.get("revoke_amount") or 0.0)
+            context.user_data.pop("admin_cmd_state", None)
+
+            async with get_user_lock(target_uid):
+                res = revoke_user_wallet_balance(target_uid, revoke_amt)
+
+            if not res.get("ok"):
+                await query.answer(str(res.get("reason", "Revoke failed.")), show_alert=True)
+                await query.edit_message_text(
+                    text=f"❌ <b>Revoke Failed</b>\n\n{html.escape(str(res.get('reason', 'Unable to revoke balance.')))}",
+                    reply_markup=build_admin_inbox_menu_keyboard(),
+                    parse_mode="HTML",
+                )
+                return
+
+            await query.answer("Balance revoked!")
+            uname_str = format_username(res.get("username"))
+            await query.edit_message_text(
+                text=(
+                    "✅ <b>Balance Revoked Successfully!</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"• <b>Revoke ID:</b> <code>{html.escape(res['revoke_id'])}</code>\n"
+                    f"• <b>User:</b> <code>{target_uid}</code> ({uname_str})\n"
+                    f"• <b>Revoked Amount:</b> <b>-₹{res['revoked_amount']:.2f}</b>\n"
+                    f"• <b>Previous Available Balance:</b> ₹{res['previous_available_balance']:.2f}\n"
+                    f"• <b>Updated Available Balance:</b> <b>₹{res['new_available_balance']:.2f}</b>\n"
+                    f"• <b>Referral Balance:</b> ₹{res['referral_balance']:.2f}\n"
+                    f"• <b>Updated Total Balance:</b> <b>₹{res['new_total_balance']:.2f}</b>"
+                ),
+                reply_markup=build_admin_inbox_menu_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+
+        if data == "adm_bcast_all":
+            cmd_state = context.user_data.get("admin_cmd_state")
+            if (
+                not isinstance(cmd_state, dict)
+                or cmd_state.get("mode") != "broadcast"
+                or cmd_state.get("step") != "choose_target"
+            ):
+                await query.answer("Broadcast session expired. Please start again.", show_alert=True)
+                return
+
+            src_chat_id = int(cmd_state.get("source_chat_id") or 0)
+            src_msg_id = int(cmd_state.get("source_message_id") or 0)
+            context.user_data.pop("admin_cmd_state", None)
+
+            all_users = fetch_all_registered_users()
+            if not all_users:
+                await query.answer("No registered users found.", show_alert=True)
+                await query.edit_message_text(
+                    text="⚠️ No registered users found in Firebase database to broadcast to.",
+                    reply_markup=build_admin_inbox_menu_keyboard(),
+                    parse_mode="HTML",
+                )
+                return
+
+            await query.answer("Starting broadcast to all users...")
+            status_msg = await query.edit_message_text(
+                text=f"📡 <b>Broadcasting message to {len(all_users)} users...</b>",
+                parse_mode="HTML",
+            )
+            await _execute_broadcast_to_users(
+                context=context,
+                status_msg=status_msg,
+                source_chat_id=src_chat_id,
+                source_message_id=src_msg_id,
+                target_users=all_users,
+            )
+            return
+
+        if data == "adm_bcast_single":
+            cmd_state = context.user_data.get("admin_cmd_state")
+            if (
+                not isinstance(cmd_state, dict)
+                or cmd_state.get("mode") != "broadcast"
+                or cmd_state.get("step") != "choose_target"
+            ):
+                await query.answer("Broadcast session expired. Please start again.", show_alert=True)
+                return
+
+            cmd_state["step"] = "single_user"
+            await query.answer()
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        styled_inline_btn(
+                            text="❌ Cancel", style="danger", callback_data="adm_menu"
+                        )
+                    ]
+                ]
+            )
+            await query.edit_message_text(
+                text=(
+                    "👤 <b>Single User Broadcast</b>\n\n"
+                    "Please enter the target user's <b>Telegram ID</b> or <b>@username</b>:"
+                ),
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            return
+
+        if data == "adm_bcast_s_yes":
+            cmd_state = context.user_data.get("admin_cmd_state")
+            if (
+                not isinstance(cmd_state, dict)
+                or cmd_state.get("mode") != "broadcast"
+                or cmd_state.get("step") != "single_confirm"
+            ):
+                await query.answer("Broadcast session expired. Please start again.", show_alert=True)
+                return
+
+            src_chat_id = int(cmd_state.get("source_chat_id") or 0)
+            src_msg_id = int(cmd_state.get("source_message_id") or 0)
+            target_uid = int(cmd_state.get("target_user_id") or 0)
+            target_uname = str(cmd_state.get("target_username") or "")
+            context.user_data.pop("admin_cmd_state", None)
+
+            await query.answer("Sending message to user...")
+            status_msg = await query.edit_message_text(
+                text=f"📡 <b>Sending broadcast message to</b> <code>{target_uid}</code>...",
+                parse_mode="HTML",
+            )
+            await _execute_broadcast_to_users(
+                context=context,
+                status_msg=status_msg,
+                source_chat_id=src_chat_id,
+                source_message_id=src_msg_id,
+                target_users=[{"user_id": target_uid, "username": target_uname}],
+            )
+            return
+
         if data == "adm_maintenance":
             clear_all_pending_input_states(context)
             await query.answer()
@@ -4945,7 +5324,10 @@ async def handle_inline_callbacks(
         if data == "adm_broadcast":
             clear_all_pending_input_states(context)
             await query.answer()
-            context.user_data["admin_cmd_state"] = {"mode": "broadcast"}
+            context.user_data["admin_cmd_state"] = {
+                "mode": "broadcast",
+                "step": "message",
+            }
             kb = InlineKeyboardMarkup(
                 [
                     [
@@ -4957,8 +5339,8 @@ async def handle_inline_callbacks(
             )
             await query.edit_message_text(
                 text=(
-                    "📢 <b>Global User Broadcast</b>\n\n"
-                    "Send the message you want to broadcast to <b>all registered users</b> now.\n"
+                    "📢 <b>Broadcast Message</b>\n\n"
+                    "Send the message you want to broadcast now.\n"
                     "<i>You can send any text, photo, video, link, sticker, document, or voice note.</i>"
                 ),
                 reply_markup=kb,
@@ -5921,6 +6303,7 @@ async def handle_inline_callbacks(
                 context=context,
                 increment_attempt=False,
                 status_message_to_edit=query.message,
+                is_recheck=True,
             )
     elif data.startswith("utr_resubmit:"):
         txid = data.split(":", 1)[1]
@@ -6012,7 +6395,7 @@ async def send_withdrawn_codes_file(
 async def handle_admin_cmd_inputs(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> bool:
-    """Handles /admin Broadcast, Check Order ID, Create Coupon for Bot, Refund User, and Change UPI ID."""
+    """Handles /admin Broadcast, Check Order ID, Create Coupon for Bot, Refund User, Revoke Balance, and Change UPI ID."""
     user = update.effective_user
     msg = update.message
     if not user or not msg or user.id != ADMIN_ID:
@@ -6032,6 +6415,122 @@ async def handle_admin_cmd_inputs(
             ]
         ]
     )
+
+    if mode == "revoke_balance":
+        step = cmd_state.get("step")
+        if step == "user":
+            if not msg.text or not msg.text.strip():
+                await msg.reply_text(
+                    "❌ Please enter a valid <b>Telegram ID</b> or <b>@username</b>:",
+                    reply_markup=cancel_kb,
+                    parse_mode="HTML",
+                )
+                return True
+
+            found_user = lookup_user_by_id_or_username(msg.text.strip())
+            if not found_user:
+                await msg.reply_text(
+                    f"❌ <b>User Not Found</b>\n\n"
+                    f"No user matching <code>{html.escape(msg.text.strip()[:50])}</code> was found in Firebase.\n"
+                    "Please enter a valid <b>Telegram ID</b> or <b>@username</b>, or tap <b>❌ Cancel</b>:",
+                    reply_markup=cancel_kb,
+                    parse_mode="HTML",
+                )
+                return True
+
+            target_uid = int(found_user["user_id"])
+            avail_bal = round(float(found_user.get("wallet_balance", 0.0)), 2)
+            ref_bal = round(float(found_user.get("referral_earnings", 0.0)), 2)
+            tot_bal = round(avail_bal + ref_bal, 2)
+            uname_str = format_username(found_user.get("username"))
+
+            cmd_state["user_id"] = target_uid
+            cmd_state["username"] = str(found_user.get("username") or "")
+            cmd_state["avail_balance"] = avail_bal
+            cmd_state["ref_balance"] = ref_bal
+            cmd_state["total_balance"] = tot_bal
+            cmd_state["step"] = "amount"
+
+            await msg.reply_text(
+                "➖ <b>Revoke Balance — Step 2</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>User:</b> <code>{target_uid}</code> ({uname_str})\n"
+                f"• <b>Available Balance:</b> <b>₹{avail_bal:.2f}</b>\n"
+                f"• <b>Referral Balance:</b> ₹{ref_bal:.2f}\n"
+                f"• <b>Total Balance:</b> <b>₹{tot_bal:.2f}</b>\n\n"
+                "Enter the <b>amount (₹)</b> you want to revoke:",
+                reply_markup=cancel_kb,
+                parse_mode="HTML",
+            )
+            return True
+
+        if step == "amount":
+            if not msg.text:
+                await msg.reply_text(
+                    "❌ Please enter a valid numeric amount in INR (e.g., <code>10</code> or <code>25</code>):",
+                    reply_markup=cancel_kb,
+                    parse_mode="HTML",
+                )
+                return True
+
+            cleaned = msg.text.strip().replace("₹", "").replace(",", "").strip()
+            if not re.fullmatch(r"\d+(\.\d{1,2})?", cleaned):
+                await msg.reply_text(
+                    "❌ <b>Invalid Amount Format</b>\n\nPlease enter numbers only (e.g., <code>10</code> or <code>50</code>):",
+                    reply_markup=cancel_kb,
+                    parse_mode="HTML",
+                )
+                return True
+
+            rvk_amt = round(float(cleaned), 2)
+            if not math.isfinite(rvk_amt) or rvk_amt <= 0 or rvk_amt > MAX_WALLET_TOPUP:
+                await msg.reply_text(
+                    f"❌ Please enter a valid amount between <b>₹1</b> and <b>₹{MAX_WALLET_TOPUP:g}</b>:",
+                    reply_markup=cancel_kb,
+                    parse_mode="HTML",
+                )
+                return True
+
+            target_uid = int(cmd_state.get("user_id") or 0)
+            prev_avail = round(float(cmd_state.get("avail_balance") or 0.0), 2)
+            ref_bal = round(float(cmd_state.get("ref_balance") or 0.0), 2)
+            projected_avail = round(prev_avail - rvk_amt, 2)
+            projected_total = round(projected_avail + ref_bal, 2)
+            uname_str = format_username(cmd_state.get("username"))
+
+            cmd_state["revoke_amount"] = rvk_amt
+            cmd_state["step"] = "confirm"
+
+            confirm_kb = InlineKeyboardMarkup(
+                [
+                    [
+                        styled_inline_btn(
+                            text="✅ Yes, Revoke Now",
+                            style="danger",
+                            callback_data="adm_rvk_yes",
+                        ),
+                        styled_inline_btn(
+                            text="❌ No, Cancel",
+                            style="primary",
+                            callback_data="adm_menu",
+                        ),
+                    ]
+                ]
+            )
+
+            await msg.reply_text(
+                "⚠️ <b>Confirm Balance Revoke</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>User:</b> <code>{target_uid}</code> ({uname_str})\n"
+                f"• <b>Current Available Balance:</b> ₹{prev_avail:.2f}\n"
+                f"• <b>Amount to Revoke:</b> <b>-₹{rvk_amt:.2f}</b>\n"
+                f"• <b>New Available Balance:</b> <b>₹{projected_avail:.2f}</b>\n"
+                f"• <b>New Total Balance:</b> <b>₹{projected_total:.2f}</b>\n\n"
+                "Do you want to confirm revoking this balance?",
+                reply_markup=confirm_kb,
+                parse_mode="HTML",
+            )
+            return True
 
     if mode == "change_upi":
         if not msg.text or not msg.text.strip():
@@ -6064,60 +6563,71 @@ async def handle_admin_cmd_inputs(
         return True
 
     if mode == "broadcast":
-        context.user_data.pop("admin_cmd_state", None)
-        all_users = fetch_all_registered_users()
-        if not all_users:
+        step = cmd_state.get("step") or "message"
+        if step == "message":
+            cmd_state["source_chat_id"] = msg.chat_id
+            cmd_state["source_message_id"] = msg.message_id
+            cmd_state["step"] = "choose_target"
             await msg.reply_text(
-                "⚠️ No registered users found in Firebase database to broadcast to.",
-                reply_markup=build_admin_inbox_menu_keyboard(),
+                "📢 <b>Select Broadcast Target</b>\n\n"
+                "Where do you want to send this message?",
+                reply_markup=build_admin_broadcast_target_keyboard(),
+                parse_mode="HTML",
             )
             return True
 
-        status_msg = await msg.reply_text(
-            f"📡 <b>Broadcasting message to {len(all_users)} users...</b>",
-            parse_mode="HTML",
-        )
-
-        sent_ok = 0
-        blocked_cnt = 0
-        failed_cnt = 0
-
-        for u in all_users:
-            target_uid = int(u["user_id"])
-            try:
-                await context.bot.copy_message(
-                    chat_id=target_uid,
-                    from_chat_id=msg.chat_id,
-                    message_id=msg.message_id,
+        if step == "single_user":
+            if not msg.text or not msg.text.strip():
+                await msg.reply_text(
+                    "❌ Please enter a valid <b>Telegram ID</b> or <b>@username</b>:",
+                    reply_markup=cancel_kb,
+                    parse_mode="HTML",
                 )
-                sent_ok += 1
-            except RetryAfter as exc:
-                await asyncio.sleep(float(exc.retry_after) + 0.5)
-                try:
-                    await context.bot.copy_message(
-                        chat_id=target_uid,
-                        from_chat_id=msg.chat_id,
-                        message_id=msg.message_id,
-                    )
-                    sent_ok += 1
-                except TelegramError:
-                    failed_cnt += 1
-            except Forbidden:
-                blocked_cnt += 1
-            except TelegramError:
-                failed_cnt += 1
-            await asyncio.sleep(0.04)
+                return True
 
-        await status_msg.edit_text(
-            "✅ <b>Broadcast Completed!</b>\n\n"
-            f"• <b>Total Users in Firebase:</b> <b>{len(all_users)}</b>\n"
-            f"• <b>Delivered:</b> <b>{sent_ok}</b>\n"
-            f"• <b>Blocked / Deactivated:</b> {blocked_cnt}\n"
-            f"• <b>Failed:</b> {failed_cnt}",
-            reply_markup=build_admin_inbox_menu_keyboard(),
-            parse_mode="HTML",
-        )
-        return True
+            found_user = lookup_user_by_id_or_username(msg.text.strip())
+            if not found_user:
+                await msg.reply_text(
+                    f"❌ <b>User Not Found</b>\n\n"
+                    f"No user matching <code>{html.escape(msg.text.strip()[:50])}</code> was found in Firebase.\n"
+                    "Please enter a valid <b>Telegram ID</b> or <b>@username</b>, or tap <b>❌ Cancel</b>:",
+                    reply_markup=cancel_kb,
+                    parse_mode="HTML",
+                )
+                return True
+
+            target_uid = int(found_user["user_id"])
+            target_uname = str(found_user.get("username") or "")
+            cmd_state["target_user_id"] = target_uid
+            cmd_state["target_username"] = target_uname
+            cmd_state["step"] = "single_confirm"
+
+            yes_no_kb = InlineKeyboardMarkup(
+                [
+                    [
+                        styled_inline_btn(
+                            text="✅ Yes",
+                            style="success",
+                            callback_data="adm_bcast_s_yes",
+                        ),
+                        styled_inline_btn(
+                            text="❌ No",
+                            style="danger",
+                            callback_data="adm_menu",
+                        ),
+                    ]
+                ]
+            )
+
+            await msg.reply_text(
+                "⚠️ <b>Confirm Single User Broadcast</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Target User:</b> <code>{target_uid}</code> ({format_username(target_uname)})\n\n"
+                "Send this message to this user inside the bot?",
+                reply_markup=yes_no_kb,
+                parse_mode="HTML",
+            )
+            return True
 
     if mode == "check_order":
         if not msg.text or not msg.text.strip():
@@ -6724,7 +7234,7 @@ async def handle_free_text_and_docs(
     if not user or not msg:
         return
 
-    # 1. /admin active wizard (Broadcast, Check Order ID, Create Coupon, Refund User, Change UPI ID)
+    # 1. /admin active wizard (Broadcast, Check Order ID, Create Coupon, Refund User, Revoke Balance, Change UPI ID)
     if user.id == ADMIN_ID and await handle_admin_cmd_inputs(update, context):
         return
 
@@ -6946,7 +7456,7 @@ async def run_bot() -> None:
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Start the bot"),
-            BotCommand("admin", "Broadcast, User List, Order Check, Coupon, Refund & UPI (Admin)"),
+            BotCommand("admin", "Broadcast, User List, Order Check, Coupon, Refund, Revoke & UPI (Admin)"),
             BotCommand("adminpanel", "Manage coupon slots, folders & stock (Admin)"),
         ]
     )
@@ -6965,9 +7475,10 @@ async def run_bot() -> None:
             handle_inline_callbacks,
             pattern=(
                 r"^(utr_acc:[A-Z0-9]+|utr_rej:[A-Z0-9]+|"
-                r"adm_menu|adm_broadcast|adm_users:\d+|adm_check_order|"
+                r"adm_menu|adm_broadcast|adm_bcast_all|adm_bcast_single|adm_bcast_s_yes|"
+                r"adm_users:\d+|adm_check_order|"
                 r"adm_maintenance|adm_maint_toggle|adm_create_coupon|"
-                r"adm_refund_user|adm_rfd_yes|adm_change_upi|"
+                r"adm_refund_user|adm_rfd_yes|adm_revoke_bal|adm_rvk_yes|adm_change_upi|"
                 r"ap_home|ap_new_slot|ap_folder_yes|ap_folder_no|ap_direct_add|ap_check_qty|"
                 r"ap_change_price|ap_prc_fld:[a-zA-Z0-9_]+|ap_prc_itm:[a-zA-Z0-9_]+:[a-zA-Z0-9_]*|"
                 r"ap_del_slots|ap_del_fld:[a-zA-Z0-9_]+|ap_del_ask:[a-zA-Z0-9_]+:[a-zA-Z0-9_]*|"
