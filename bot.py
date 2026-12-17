@@ -452,6 +452,23 @@ def code_to_firebase_key(code: str) -> str:
     return hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:32]
 
 
+def _canonical_item_signatures(raw_item: str) -> set[str]:
+    """Builds canonical representations of a coupon/link/JSON so multi-line/JSON formatting variations match accurately."""
+    s = (raw_item or "").strip()
+    if not s:
+        return set()
+    sigs: set[str] = {s, re.sub(r"\s+", "", s)}
+    ok, parsed, _ = _parse_structured_object(s)
+    if ok and isinstance(parsed, (dict, list)):
+        try:
+            canon = json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            sigs.add(canon)
+            sigs.add(re.sub(r"\s+", "", canon))
+        except (ValueError, TypeError):
+            pass
+    return sigs
+
+
 # =====================================================================
 # Firebase Realtime Database Initialization & Core Persistence
 # =====================================================================
@@ -578,8 +595,165 @@ def generate_upi_qr(
 
 
 # =====================================================================
-# Firebase Bot Promo Coupons, User Refund & Revoke Balance Helpers
+# Firebase Bot Promo Coupons, User Refund, Revoke Balance & Sold Lookup
 # =====================================================================
+
+
+def calculate_admin_total_earning() -> dict[str, Any]:
+    """Calculates total non-admin earnings from Firebase orders (excluding ADMIN_ID purchases)."""
+    all_orders = fb_ref("orders").get()
+    if not isinstance(all_orders, dict):
+        return {"total_earning": 0.0, "orders_count": 0}
+
+    net_earning = 0.0
+    counted_orders = 0
+
+    for o in all_orders.values():
+        if not isinstance(o, dict):
+            continue
+        uid = int(o.get("user_id") or 0)
+        if not uid or uid == ADMIN_ID:
+            continue
+        qty = int(o.get("quantity") or 1)
+        unit_p = float(o.get("price") or 0.0)
+        raw_total = o.get("total_price")
+        gross_amt = float(raw_total) if raw_total is not None else round(unit_p * qty, 2)
+        refunded_amt = float(o.get("refunded_amount") or 0.0)
+        net_amt = max(0.0, round(gross_amt - refunded_amt, 2))
+        net_earning = round(net_earning + net_amt, 2)
+        counted_orders += 1
+
+    return {"total_earning": net_earning, "orders_count": counted_orders}
+
+
+def _extract_query_coupon_candidates(raw_input: str) -> list[str]:
+    parsed = parse_coupons_or_links(raw_input)
+    if parsed:
+        return parsed
+    s = (raw_input or "").strip()
+    return [s] if s else []
+
+
+def lookup_sold_coupon_details(raw_query: str) -> dict[str, Any]:
+    candidates = _extract_query_coupon_candidates(raw_query)
+    if not candidates:
+        return {"found": False, "reason": "Empty coupon input."}
+
+    query_item = candidates[0].strip()
+    query_key = code_to_firebase_key(query_item)
+    query_sigs = _canonical_item_signatures(query_item)
+
+    all_orders = fb_ref("orders").get()
+    orders_dict = all_orders if isinstance(all_orders, dict) else {}
+
+    all_users = fb_ref("users").get()
+    users_dict = all_users if isinstance(all_users, dict) else {}
+
+    all_codes = fb_ref("coupon_codes").get()
+    codes_dict = all_codes if isinstance(all_codes, dict) else {}
+
+    matched_order: dict[str, Any] | None = None
+    matched_code_entry: dict[str, Any] | None = None
+
+    for ckey, cdata in codes_dict.items():
+        if not isinstance(cdata, dict):
+            continue
+        stored_code = str(cdata.get("code") or "").strip()
+        if ckey == query_key or (query_sigs & _canonical_item_signatures(stored_code)):
+            matched_code_entry = cdata
+            oid_ref = str(cdata.get("order_id") or "").strip()
+            if oid_ref and isinstance(orders_dict.get(oid_ref), dict):
+                matched_order = orders_dict[oid_ref]
+                break
+
+    if matched_order is None and orders_dict:
+        sorted_orders = sorted(
+            [o for o in orders_dict.values() if isinstance(o, dict)],
+            key=lambda x: str(x.get("created_at") or ""),
+            reverse=True,
+        )
+        for o in sorted_orders:
+            d_codes = o.get("delivered_codes")
+            if not isinstance(d_codes, list):
+                continue
+            for dc in d_codes:
+                dc_str = str(dc).strip()
+                if code_to_firebase_key(dc_str) == query_key or (
+                    query_sigs & _canonical_item_signatures(dc_str)
+                ):
+                    matched_order = o
+                    break
+            if matched_order is not None:
+                break
+
+    if matched_order is not None:
+        uid = int(matched_order.get("user_id") or 0)
+        u_info = users_dict.get(str(uid), {}) if uid else {}
+        if not isinstance(u_info, dict):
+            u_info = {}
+
+        qty = int(matched_order.get("quantity") or 1)
+        unit_price = float(matched_order.get("price") or 0.0)
+        raw_total = matched_order.get("total_price")
+        total_paid = round(
+            float(raw_total) if raw_total is not None else unit_price * qty, 2
+        )
+
+        cur_avail = round(float(u_info.get("wallet_balance") or 0.0), 2)
+        cur_ref = round(float(u_info.get("referral_earnings") or 0.0), 2)
+        cur_total = round(cur_avail + cur_ref, 2)
+
+        pmethod = str(matched_order.get("payment_method") or "").strip()
+        if pmethod.lower() == "wallet":
+            after_avail = cur_avail
+            after_ref = cur_ref
+            after_total = cur_total
+            before_total = round(after_total + total_paid, 2)
+            before_avail = round(before_total - after_ref, 2)
+        else:
+            after_avail = cur_avail
+            after_ref = cur_ref
+            after_total = cur_total
+            before_avail = cur_avail
+            before_total = cur_total
+
+        return {
+            "found": True,
+            "query_item": query_item,
+            "order_id": str(matched_order.get("order_id") or "N/A"),
+            "txid": str(matched_order.get("txid") or "N/A"),
+            "utr": str(matched_order.get("utr") or "").strip(),
+            "payment_method": pmethod or "N/A",
+            "coupon_name": str(matched_order.get("coupon_name") or "Item"),
+            "quantity": qty,
+            "unit_price": unit_price,
+            "total_paid": total_paid,
+            "delivered_at": str(matched_order.get("created_at") or ""),
+            "user_id": uid,
+            "username": u_info.get("username") or matched_order.get("username") or "",
+            "first_name": u_info.get("first_name") or matched_order.get("first_name") or "User",
+            "before_avail": before_avail,
+            "before_total": before_total,
+            "after_avail": after_avail,
+            "after_ref": after_ref,
+            "after_total": after_total,
+        }
+
+    if matched_code_entry is not None and matched_code_entry.get("is_withdrawn"):
+        return {
+            "found": False,
+            "withdrawn": True,
+            "withdrawal_id": str(matched_code_entry.get("withdrawal_id") or "N/A"),
+            "withdrawn_at": str(matched_code_entry.get("withdrawn_at") or ""),
+        }
+
+    if matched_code_entry is not None and not matched_code_entry.get("is_sold"):
+        return {
+            "found": False,
+            "unsold": True,
+        }
+
+    return {"found": False}
 
 
 def create_bot_promo_coupon(amount: float, max_users: int) -> dict[str, Any]:
@@ -2420,8 +2594,99 @@ def build_main_menu_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def format_admin_inbox_menu_text() -> str:
+    active_upi = html.escape(get_active_upi_id())
+    earning_info = calculate_admin_total_earning()
+    total_earning = float(earning_info.get("total_earning") or 0.0)
+    return (
+        "🛡️ <b>Admin Controls</b>\n"
+        f"• <b>Active UPI ID:</b> <code>{active_upi}</code>\n"
+        f"• <b>Total Earning:</b> <b>₹{total_earning:.2f}</b>\n\n"
+        "Select an action below:"
+    )
+
+
+def format_sold_coupon_lookup_report(res: dict[str, Any]) -> str:
+    if not res.get("found"):
+        if res.get("withdrawn"):
+            wid = html.escape(str(res.get("withdrawal_id") or "N/A"))
+            w_raw = str(res.get("withdrawn_at") or "")
+            try:
+                w_dt = datetime.fromisoformat(w_raw).astimezone(IST).strftime("%d %b %Y, %I:%M:%S %p IST")
+            except ValueError:
+                w_dt = html.escape(w_raw) or "N/A"
+            return (
+                "📤 <b>COUPON WITHDRAWN BY ADMIN</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "This coupon was not sold to a user—it was withdrawn via admin panel.\n"
+                f"• <b>Withdrawal ID:</b> <code>{wid}</code>\n"
+                f"• <b>Withdrawn At:</b> {w_dt}"
+            )
+        if res.get("unsold"):
+            return (
+                "📦 <b>COUPON CURRENTLY IN LIVE STOCK</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "This coupon is still unsold in Firebase inventory and has not been delivered to any user yet."
+            )
+        return (
+            "❌ <b>SOLD COUPON NOT FOUND</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "No delivered order matching this coupon/link/JSON was found in the database."
+        )
+
+    oid = html.escape(str(res.get("order_id") or "N/A"))
+    txid = html.escape(str(res.get("txid") or "N/A"))
+    pmethod = html.escape(str(res.get("payment_method") or "N/A"))
+    utr = str(res.get("utr") or "").strip()
+    utr_line = f"• <b>12-Digit UTR:</b> <code>{html.escape(utr)}</code>\n" if utr else ""
+
+    uid = int(res.get("user_id") or 0)
+    fname = html.escape(str(res.get("first_name") or "User"))
+    uname_str = format_username(res.get("username"))
+
+    cname = html.escape(str(res.get("coupon_name") or "Item"))
+    qty = int(res.get("quantity") or 1)
+    unit_p = float(res.get("unit_price") or 0.0)
+    total_paid = float(res.get("total_paid") or 0.0)
+
+    raw_ts = str(res.get("delivered_at") or "")
+    try:
+        dt = datetime.fromisoformat(raw_ts).astimezone(IST)
+        ts_str = dt.strftime("%d %b %Y, %I:%M:%S %p IST")
+    except ValueError:
+        ts_str = html.escape(raw_ts) or "N/A"
+
+    before_avail = float(res.get("before_avail") or 0.0)
+    before_total = float(res.get("before_total") or 0.0)
+    after_avail = float(res.get("after_avail") or 0.0)
+    after_total = float(res.get("after_total") or 0.0)
+
+    matched_block = format_delivered_codes_block([str(res.get("query_item") or "")])
+
+    return (
+        "🎟️ <b>SOLD COUPON DELIVERY DETAILS</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Delivered To User:</b> <code>{uid}</code> ({uname_str} • {fname})\n"
+        f"• <b>Delivered At:</b> {ts_str}\n"
+        f"• <b>Order ID:</b> <code>{oid}</code>\n"
+        f"• <b>Transaction ID:</b> <code>{txid}</code>\n"
+        f"• <b>Payment Method:</b> <b>{pmethod}</b>\n"
+        f"{utr_line}\n"
+        "<b>Order &amp; Item Details</b>\n"
+        f"• <b>Slot / Item:</b> <b>{cname}</b>\n"
+        f"• <b>Unit Price:</b> ₹{unit_p:g}\n"
+        f"• <b>Order Quantity:</b> <b>{format_qty_expression(qty)}</b> ({qty})\n"
+        f"• <b>Order Total Paid:</b> <b>₹{total_paid:.2f}</b>\n\n"
+        "<b>User Balance Details</b>\n"
+        f"• <b>Balance Before Purchase:</b> ₹{before_total:.2f} (Available: ₹{before_avail:.2f})\n"
+        f"• <b>Balance Remaining After Purchase:</b> <b>₹{after_total:.2f}</b> (Available: ₹{after_avail:.2f})\n\n"
+        "<b>Matched Coupon / Item</b>\n"
+        f"{matched_block}"
+    )
+
+
 def build_admin_inbox_menu_keyboard() -> InlineKeyboardMarkup:
-    """Broadcast, User List, Check Order ID, Maintenance Mode, Create Coupon for Bot, Refund User, Revoke Balance, Change UPI ID + Cancel."""
+    """Broadcast, User List, Check Order ID, Maintenance Mode, Create Coupon for Bot, Refund User, Revoke Balance, Change UPI ID, Check Sold Coupon + Cancel."""
     return InlineKeyboardMarkup(
         [
             [
@@ -2474,10 +2739,15 @@ def build_admin_inbox_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 styled_inline_btn(
+                    text="🧾 Check Sold Coupon",
+                    style="primary",
+                    callback_data="adm_check_sold_cpn",
+                ),
+                styled_inline_btn(
                     text="❌ Cancel",
                     style="danger",
                     callback_data="back_to_home",
-                )
+                ),
             ],
         ]
     )
@@ -4058,7 +4328,7 @@ async def start_command(
 async def admin_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Unlocked /admin command with Broadcast, User List, Check Order ID, Maintenance Mode, Create Coupon for Bot, Refund User, Revoke Balance, Change UPI ID + Cancel."""
+    """Unlocked /admin command with Broadcast, User List, Check Order ID, Maintenance Mode, Create Coupon for Bot, Refund User, Revoke Balance, Change UPI ID, Check Sold Coupon + Cancel."""
     user = update.effective_user
     if not user or not update.message:
         return
@@ -4073,9 +4343,8 @@ async def admin_command(
         )
         return
 
-    active_upi = html.escape(get_active_upi_id())
     await update.message.reply_text(
-        f"🛡️ <b>Admin Controls</b>\n• <b>Active UPI ID:</b> <code>{active_upi}</code>\n\nSelect an action below:",
+        format_admin_inbox_menu_text(),
         reply_markup=build_admin_inbox_menu_keyboard(),
         parse_mode="HTML",
     )
@@ -5094,10 +5363,33 @@ async def handle_inline_callbacks(
         if data == "adm_menu":
             clear_all_pending_input_states(context)
             await query.answer()
-            active_upi = html.escape(get_active_upi_id())
             await query.edit_message_text(
-                text=f"🛡️ <b>Admin Controls</b>\n• <b>Active UPI ID:</b> <code>{active_upi}</code>\n\nSelect an action below:",
+                text=format_admin_inbox_menu_text(),
                 reply_markup=build_admin_inbox_menu_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+
+        if data == "adm_check_sold_cpn":
+            clear_all_pending_input_states(context)
+            await query.answer()
+            context.user_data["admin_cmd_state"] = {"mode": "check_sold_coupon"}
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        styled_inline_btn(
+                            text="❌ Cancel", style="danger", callback_data="adm_menu"
+                        )
+                    ]
+                ]
+            )
+            await query.edit_message_text(
+                text=(
+                    "🧾 <b>Check Sold Coupon</b>\n\n"
+                    "Send the <b>coupon code, link, or JSON item</b> (even a single item from a multi-item order) "
+                    "to check who received it and their full order/balance details:"
+                ),
+                reply_markup=kb,
                 parse_mode="HTML",
             )
             return
@@ -6395,7 +6687,7 @@ async def send_withdrawn_codes_file(
 async def handle_admin_cmd_inputs(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> bool:
-    """Handles /admin Broadcast, Check Order ID, Create Coupon for Bot, Refund User, Revoke Balance, and Change UPI ID."""
+    """Handles /admin Broadcast, Check Order ID, Create Coupon for Bot, Refund User, Revoke Balance, Change UPI ID, and Check Sold Coupon."""
     user = update.effective_user
     msg = update.message
     if not user or not msg or user.id != ADMIN_ID:
@@ -6415,6 +6707,34 @@ async def handle_admin_cmd_inputs(
             ]
         ]
     )
+
+    if mode == "check_sold_coupon":
+        raw_query = ""
+        if msg.document:
+            fname = (msg.document.file_name or "").lower()
+            if fname.endswith((".txt", ".json")):
+                tg_file = await context.bot.get_file(msg.document.file_id)
+                file_bytes = await tg_file.download_as_bytearray()
+                raw_query = file_bytes.decode("utf-8", errors="ignore").strip()
+        elif msg.text:
+            raw_query = msg.text.strip()
+
+        if not raw_query:
+            await msg.reply_text(
+                "❌ Please send a valid <b>coupon code, link, or JSON item</b> to check:",
+                reply_markup=cancel_kb,
+                parse_mode="HTML",
+            )
+            return True
+
+        lookup_res = lookup_sold_coupon_details(raw_query)
+        context.user_data.pop("admin_cmd_state", None)
+        await msg.reply_text(
+            text=format_sold_coupon_lookup_report(lookup_res),
+            reply_markup=build_admin_inbox_menu_keyboard(),
+            parse_mode="HTML",
+        )
+        return True
 
     if mode == "revoke_balance":
         step = cmd_state.get("step")
@@ -7234,7 +7554,7 @@ async def handle_free_text_and_docs(
     if not user or not msg:
         return
 
-    # 1. /admin active wizard (Broadcast, Check Order ID, Create Coupon, Refund User, Revoke Balance, Change UPI ID)
+    # 1. /admin active wizard (Broadcast, Check Order ID, Create Coupon, Refund User, Revoke Balance, Change UPI ID, Check Sold Coupon)
     if user.id == ADMIN_ID and await handle_admin_cmd_inputs(update, context):
         return
 
@@ -7456,7 +7776,7 @@ async def run_bot() -> None:
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Start the bot"),
-            BotCommand("admin", "Broadcast, User List, Order Check, Coupon, Refund, Revoke & UPI (Admin)"),
+            BotCommand("admin", "Admin Controls — Broadcast, Users, Orders, Coupon, Refund, Revoke, UPI & Sold Check"),
             BotCommand("adminpanel", "Manage coupon slots, folders & stock (Admin)"),
         ]
     )
@@ -7475,7 +7795,7 @@ async def run_bot() -> None:
             handle_inline_callbacks,
             pattern=(
                 r"^(utr_acc:[A-Z0-9]+|utr_rej:[A-Z0-9]+|"
-                r"adm_menu|adm_broadcast|adm_bcast_all|adm_bcast_single|adm_bcast_s_yes|"
+                r"adm_menu|adm_check_sold_cpn|adm_broadcast|adm_bcast_all|adm_bcast_single|adm_bcast_s_yes|"
                 r"adm_users:\d+|adm_check_order|"
                 r"adm_maintenance|adm_maint_toggle|adm_create_coupon|"
                 r"adm_refund_user|adm_rfd_yes|adm_revoke_bal|adm_rvk_yes|adm_change_upi|"
